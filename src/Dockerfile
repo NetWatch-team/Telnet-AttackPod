@@ -1,7 +1,11 @@
 FROM python:3.12-slim
 
-# Create a non-root user
-RUN groupadd -r appuser && useradd -r -g appuser -m appuser
+# Patch base OS packages and create a non-root user
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r appuser \
+    && useradd -r -g appuser -m appuser
 
 WORKDIR /home/appuser/code
 
