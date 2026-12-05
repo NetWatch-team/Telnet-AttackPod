@@ -156,14 +156,14 @@ class TestMonitorAdvancedFunctions(unittest.TestCase):
             submit_attack("8.8.8.8", "user2", "pass2", "ev2", "1.2.3.4", 1235)
             self.assertEqual(test_q.qsize(), 1)
 
-    def test_validate_configuration_warnings(self):
-        """Test validate_configuration detects missing credentials"""
-        from monitor import validate_configuration
+    def test_validate_configuration_fails_fast(self):
+        """Test validate_configuration logs error and raises ConfigurationError on missing credentials"""
+        from monitor import ConfigurationError, validate_configuration
 
-        with patch("monitor.logging.warning") as mock_warn:
-            # Without auth configured, warning should be logged
-            validate_configuration()
-            self.assertTrue(mock_warn.called)
+        with patch("monitor.logging.error") as mock_error:
+            with self.assertRaises(ConfigurationError):
+                validate_configuration()
+            self.assertTrue(mock_error.called)
 
     def test_handle_shutdown_signal(self):
         """Test that handle_shutdown_signal sets shutdown_event"""
@@ -259,6 +259,41 @@ class TestMonitorAdvancedFunctions(unittest.TestCase):
         self.assertEqual(call_kwargs["busybox_token"], "MIRAI")
         self.assertEqual(call_kwargs["payload_url"], "http://198.51.100.5/bins/bot.arm")
         self.assertIn("/bin/busybox MIRAI", call_kwargs["initial_command"])
+
+    def test_validate_configuration_rejects_partial_or_placeholder_vars(self):
+        """Test validate_configuration fails fast on partial, blank, or placeholder values."""
+        from monitor import ConfigurationError, validate_configuration
+
+        cases = [
+            ("", ""),
+            ("   ", "550e8400-e29b-41d4-a716-446655440000"),
+            ("valid-api-key-999", ""),
+            ("valid-api-key-999", "your-unique-uuid-here"),
+            ("<API_KEY_FROM_NETWATCH_TEAM>", "550e8400-e29b-41d4-a716-446655440000"),
+            ("CHANGEME", "550e8400-e29b-41d4-a716-446655440000"),
+            ("valid-api-key-999", "placeholder"),
+        ]
+        for auth_val, uuid_val in cases:
+            with patch.dict(
+                os.environ,
+                {
+                    "NETWATCH_COLLECTOR_AUTHORIZATION": auth_val,
+                    "SENSOR_UUID": uuid_val,
+                },
+                clear=False,
+            ):
+                with self.assertRaises(ConfigurationError):
+                    validate_configuration()
+
+        with patch.dict(
+            os.environ,
+            {
+                "NETWATCH_COLLECTOR_AUTHORIZATION": "valid-api-key-999",
+                "SENSOR_UUID": "550e8400-e29b-41d4-a716-446655440000",
+            },
+            clear=False,
+        ):
+            validate_configuration()
 
 
 if __name__ == "__main__":

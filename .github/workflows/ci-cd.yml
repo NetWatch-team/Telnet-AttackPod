@@ -44,6 +44,24 @@ jobs:
         run: bandit ${{ env.SRC_DIR }}/monitor.py -ll -ii
       - name: Dependency Vulnerability Audit (pip-audit)
         run: pip-audit -r ${{ env.REQUIREMENTS_FILE }} --strict --desc
+      - name: Validate Secure Configuration Defaults
+        run: |
+          python3 -c '
+          import os, sys
+          sys.path.insert(0, "src")
+          os.environ.pop("TELNET_BIND_HOST", None)
+          os.environ.pop("NETWATCH_COLLECTOR_AUTHORIZATION", None)
+          os.environ.pop("SENSOR_UUID", None)
+          import monitor
+          assert monitor.TELNET_BIND_HOST == "127.0.0.1", f"Insecure default bind host: {monitor.TELNET_BIND_HOST}"
+          try:
+              monitor.validate_configuration()
+          except monitor.ConfigurationError:
+              pass
+          else:
+              raise SystemExit("validate_configuration() failed to reject missing credentials!")
+          print("Secure default configuration check passed.")
+          '
 
   test-gate:
     name: "Gate 3: Unit Tests"

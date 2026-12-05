@@ -41,11 +41,14 @@ In the cloned repository copy the file `template.env` to `.env` and populate it 
     ```bash
     cp template.env .env
     ```
- 3. Edit the `.env` file and add your API-key:
+ 3. Edit the `.env` file and set **both required environment variables** to real, non-placeholder values (the AttackPod will **fail fast and exit on startup** if either is missing or still set to a placeholder):
 
     ```bash
-    NETWATCH_COLLECTOR_AUTHORIZATION=<API_KEY_FROM_NETWATCH_TEAM>
+    NETWATCH_COLLECTOR_AUTHORIZATION=your_real_netwatch_api_key
+    SENSOR_UUID=$(uuidgen)
     ```
+
+    > **Security Notice:** Never leave `NETWATCH_COLLECTOR_AUTHORIZATION` or `SENSOR_UUID` empty or set to template placeholder values. When running `monitor.py` directly outside Docker, `TELNET_BIND_HOST` defaults to `127.0.0.1` for safety; Docker deployments explicitly bind `0.0.0.0` inside the isolated container for port mapping (`23:2323`).
 
 #### 4. Start the Telnet-AttackPod in test-mode
 To start the container, run the following commands *in the directory where the repository resides with the file:* `docker-compose.yml` *\[e.g.:* `~/Telnet-AttackPod`*\]*.

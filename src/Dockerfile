@@ -16,6 +16,9 @@ RUN chown -R appuser:appuser /home/appuser/code
 
 USER appuser
 
+# Container-scoped bind address for Docker port mapping (23:2323); monitor.py defaults to 127.0.0.1
+ENV TELNET_BIND_HOST=0.0.0.0
+
 # Expose the internal non-privileged port
 EXPOSE 2323
 

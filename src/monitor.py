@@ -43,7 +43,8 @@ MAX_IP_RETRY_ATTEMPTS = int(os.getenv("MAX_IP_RETRY_ATTEMPTS", "50"))  # max att
 IP_RETRY_DELAY_SECONDS = int(os.getenv("IP_RETRY_DELAY_SECONDS", "10"))  # delay between IP detection retries
 
 # Telnet Server Configuration
-TELNET_BIND_HOST = os.getenv("TELNET_BIND_HOST", "0.0.0.0")  # nosec B104
+# Default to loopback for safety; containerized deployments explicitly set TELNET_BIND_HOST=0.0.0.0
+TELNET_BIND_HOST = os.getenv("TELNET_BIND_HOST", "127.0.0.1")
 TELNET_INTERNAL_PORT = int(os.getenv("TELNET_INTERNAL_PORT", "2323"))  # non-privileged port inside Docker
 TELNET_LISTEN_BACKLOG = int(os.getenv("TELNET_LISTEN_BACKLOG", "100"))  # max queued connections
 CLIENT_TIMEOUT_SECONDS = int(os.getenv("CLIENT_TIMEOUT_SECONDS", "30"))  # timeout for client connections
@@ -123,20 +124,61 @@ def _check_if_in_test_mode() -> bool:
     return get_env("NETWATCH_TEST_MODE", "false").lower() == "true"
 
 
-def validate_configuration() -> None:
-    """
-    Validate critical environment variables at startup and log warnings if missing.
-    """
-    auth_token = get_env("NETWATCH_COLLECTOR_AUTHORIZATION", "")
-    if not auth_token or auth_token == "<API_KEY_FROM_NETWATCH_TEAM>":
-        logging.warning(
-            "[!] WARNING: NETWATCH_COLLECTOR_AUTHORIZATION is not configured. "
-            "Attacks will fail to submit to the NetWatch collector API."
-        )
+class ConfigurationError(ValueError):
+    """Raised when required runtime configuration is missing or uses an insecure placeholder."""
 
-    uuid = get_env("SENSOR_UUID", "")
-    if not uuid or uuid == "your-unique-uuid-here":
-        logging.warning("[!] WARNING: SENSOR_UUID is not configured or using placeholder value.")
+
+_PLACEHOLDER_LITERALS = frozenset(
+    {
+        "changeme",
+        "change-me",
+        "change_me",
+        "placeholder",
+        "replace-me",
+        "replace_me",
+        "todo",
+        "xxx",
+    }
+)
+
+
+def _is_placeholder_value(value: str) -> bool:
+    """Return True if a configuration value is empty or an unreplaced template placeholder."""
+    stripped = value.strip()
+    if not stripped:
+        return True
+    if stripped.startswith("<") and stripped.endswith(">"):
+        return True
+    lower = stripped.lower()
+    if lower.startswith("your-") or lower.startswith("your_"):
+        return True
+    return lower in _PLACEHOLDER_LITERALS
+
+
+def validate_configuration() -> None:
+    """Validate required environment variables at startup and fail fast on missing/placeholder values.
+
+    Raises:
+        ConfigurationError: If NETWATCH_COLLECTOR_AUTHORIZATION or SENSOR_UUID is missing
+            or still set to a placeholder value.
+    """
+    required_vars = (
+        "NETWATCH_COLLECTOR_AUTHORIZATION",
+        "SENSOR_UUID",
+    )
+    invalid_vars: List[str] = []
+    for var_name in required_vars:
+        if _is_placeholder_value(get_env(var_name, "")):
+            invalid_vars.append(var_name)
+
+    if invalid_vars:
+        missing_list = ", ".join(invalid_vars)
+        msg = (
+            f"Missing or insecure placeholder configuration for required environment "
+            f"variable(s): {missing_list}. Set explicit non-placeholder values before starting."
+        )
+        logging.error(f"[!] FATAL: {msg}")
+        raise ConfigurationError(msg)
 
 
 # Private and non-routable network ranges per RFC 1918 and related standards
@@ -724,8 +766,12 @@ if __name__ == "__main__":
     logging.info("[+] Starting NetWatch Telnet AttackPod")
     logging.info("=" * 60)
 
-    # Validate essential environment configurations
-    validate_configuration()
+    # Validate essential environment configurations (fail fast on missing/placeholder values)
+    try:
+        validate_configuration()
+    except ConfigurationError as exc:
+        logging.critical(f"[!] Startup aborted due to invalid configuration: {exc}")
+        sys.exit(1)
 
     # Display test mode warning prominently
     if _check_if_in_test_mode():

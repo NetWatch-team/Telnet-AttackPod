@@ -6,10 +6,13 @@ services:
     image: netwatchteam/netwatch_telnet-attackpod:0.2
     container_name: netwatch_telnet-attackpod
     environment:
-      SENSOR_UUID: "your-unique-uuid-here"
+      # Required: must be set to real non-placeholder values in .env
+      SENSOR_UUID: "${SENSOR_UUID:?SENSOR_UUID must be set in .env}"
       SENSOR_TLP: "CLEAR"
-      NETWATCH_COLLECTOR_AUTHORIZATION: ${NETWATCH_COLLECTOR_AUTHORIZATION}
+      NETWATCH_COLLECTOR_AUTHORIZATION: "${NETWATCH_COLLECTOR_AUTHORIZATION:?NETWATCH_COLLECTOR_AUTHORIZATION must be set in .env}"
       NETWATCH_COLLECTOR_URL: "https://api.netwatch.team"
+      # Explicit container-scoped bind host for port mapping 23:2323 (app defaults to 127.0.0.1)
+      TELNET_BIND_HOST: "${TELNET_BIND_HOST:-0.0.0.0}"
       ATTACK_POD_IP: "" # Leave empty for auto-detection
       NETWATCH_TEST_MODE: "false"
     restart: unless-stopped

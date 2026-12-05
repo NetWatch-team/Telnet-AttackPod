@@ -30,7 +30,13 @@ class TestMonitorFunctions(unittest.TestCase):
     def setUp(self):
         """Set up test fixtures before each test method."""
         # Clear any test environment variables
-        test_vars = ["TEST_VAR", "NETWATCH_TEST_MODE"]
+        test_vars = [
+            "TEST_VAR",
+            "NETWATCH_TEST_MODE",
+            "NETWATCH_COLLECTOR_AUTHORIZATION",
+            "SENSOR_UUID",
+            "TELNET_BIND_HOST",
+        ]
         for var in test_vars:
             if var in os.environ:
                 del os.environ[var]
@@ -110,6 +116,28 @@ class TestMonitorFunctions(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 monitor.get_local_ip(max_retries=2, retry_delay=0)
             mock_exit.assert_called_once_with(1)
+
+    def test_validate_configuration_fails_when_missing(self):
+        """Test validate_configuration raises ConfigurationError if required vars are missing."""
+        with self.assertRaises(monitor.ConfigurationError):
+            monitor.validate_configuration()
+
+    def test_validate_configuration_fails_on_placeholders(self):
+        """Test validate_configuration rejects placeholder values."""
+        os.environ["NETWATCH_COLLECTOR_AUTHORIZATION"] = "<API_KEY_FROM_NETWATCH_TEAM>"
+        os.environ["SENSOR_UUID"] = "your-unique-uuid-here"
+        with self.assertRaises(monitor.ConfigurationError):
+            monitor.validate_configuration()
+
+    def test_validate_configuration_succeeds_with_valid_values(self):
+        """Test validate_configuration passes when required vars are explicitly configured."""
+        os.environ["NETWATCH_COLLECTOR_AUTHORIZATION"] = "real-secret-api-token-12345"
+        os.environ["SENSOR_UUID"] = "550e8400-e29b-41d4-a716-446655440000"
+        monitor.validate_configuration()
+
+    def test_default_telnet_bind_host_is_loopback(self):
+        """Test TELNET_BIND_HOST defaults to 127.0.0.1 rather than 0.0.0.0."""
+        self.assertEqual(monitor.TELNET_BIND_HOST, "127.0.0.1")
 
 
 if __name__ == "__main__":
