@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Patch base OS packages and create a non-root user
 RUN apt-get update \
