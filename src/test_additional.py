@@ -295,6 +295,142 @@ class TestMonitorAdvancedFunctions(unittest.TestCase):
         ):
             validate_configuration()
 
+    def test_enqueue_attack_drop_oldest_when_full(self):
+        """Test enqueue_attack evicts the oldest payload when the bounded queue is full."""
+        import queue
+
+        from monitor import enqueue_attack
+
+        q = queue.Queue(maxsize=2)
+        enqueue_attack({"source": "1.1.1.1"}, q)
+        enqueue_attack({"source": "2.2.2.2"}, q)
+        enqueue_attack({"source": "3.3.3.3"}, q)
+        self.assertEqual(q.qsize(), 2)
+        self.assertEqual(q.get_nowait()["source"], "2.2.2.2")
+        self.assertEqual(q.get_nowait()["source"], "3.3.3.3")
+
+    def test_attack_forward_worker_requeues_transient_http_statuses(self):
+        """Test attack_forward_worker re-enqueues and backs off on 429 and 5xx responses."""
+        import queue
+
+        import monitor
+
+        for status_code in (429, 500, 502, 503, 504):
+            monitor.shutdown_event.clear()
+            q = queue.Queue(maxsize=10)
+            payload = {"source": "203.0.113.10", "metadata": {"username": "root"}}
+            q.put(payload)
+
+            wait_calls = []
+
+            def fake_wait(timeout=None, _calls=wait_calls):
+                _calls.append(timeout)
+                monitor.shutdown_event.set()
+                return True
+
+            mock_session = MagicMock()
+            mock_session.post.return_value = MagicMock(status_code=status_code, text="Service Unavailable")
+            mock_session.headers = {}
+
+            with (
+                patch.object(monitor.requests, "Session", return_value=mock_session),
+                patch.object(monitor.shutdown_event, "wait", side_effect=fake_wait),
+            ):
+                monitor.attack_forward_worker(q)
+
+            self.assertEqual(wait_calls, [monitor.INITIAL_BACKOFF_SECONDS])
+            self.assertEqual(q.qsize(), 1)
+            self.assertEqual(q.get_nowait(), payload)
+        monitor.shutdown_event.clear()
+
+    def test_attack_forward_worker_drops_permanent_4xx(self):
+        """Test attack_forward_worker drops permanent 4xx errors without retrying or backing off."""
+        import queue
+
+        import monitor
+
+        for status_code in (400, 401, 403, 422):
+            monitor.shutdown_event.clear()
+            q = queue.Queue(maxsize=10)
+            q.put({"source": "203.0.113.10", "metadata": {"username": "root"}})
+
+            def fake_post(*_args, _code=status_code, **_kwargs):
+                monitor.shutdown_event.set()
+                return MagicMock(status_code=_code, text="Client Error")
+
+            mock_session = MagicMock()
+            mock_session.post.side_effect = fake_post
+            mock_session.headers = {}
+
+            with (
+                patch.object(monitor.requests, "Session", return_value=mock_session),
+                patch.object(monitor.shutdown_event, "wait") as mock_wait,
+            ):
+                monitor.attack_forward_worker(q)
+
+            self.assertTrue(q.empty())
+            mock_wait.assert_not_called()
+        monitor.shutdown_event.clear()
+
+    def test_attack_forward_worker_exponential_backoff_and_network_exceptions(self):
+        """Test exponential backoff caps at MAX_BACKOFF_SECONDS, resets on 200, and handles Timeout/RequestException."""
+        import queue
+
+        import requests
+
+        import monitor
+
+        monitor.shutdown_event.clear()
+        q = queue.Queue(maxsize=10)
+        payload1 = {"source": "203.0.113.1", "metadata": {"username": "root"}}
+        payload2 = {"source": "203.0.113.2", "metadata": {"username": "admin"}}
+        q.put(payload1)
+
+        events = [
+            requests.exceptions.Timeout("timed out"),
+            requests.exceptions.ConnectionError("refused"),
+            MagicMock(status_code=503, text="NOSRV"),
+            MagicMock(status_code=503, text="NOSRV"),
+            MagicMock(status_code=503, text="NOSRV"),
+            MagicMock(status_code=503, text="NOSRV"),
+            MagicMock(status_code=200, text="OK"),
+            MagicMock(status_code=502, text="Bad Gateway"),
+        ]
+        idx = 0
+
+        def fake_post(*_args, **_kwargs):
+            nonlocal idx
+            item = events[idx]
+            idx += 1
+            if isinstance(item, Exception):
+                raise item
+            if item.status_code == 200:
+                q.put(payload2)
+            return item
+
+        wait_calls = []
+
+        def fake_wait(timeout=None):
+            wait_calls.append(timeout)
+            if idx >= len(events):
+                monitor.shutdown_event.set()
+            return False
+
+        mock_session = MagicMock()
+        mock_session.post.side_effect = fake_post
+        mock_session.headers = {}
+
+        with (
+            patch.object(monitor.requests, "Session", return_value=mock_session),
+            patch.object(monitor.shutdown_event, "wait", side_effect=fake_wait),
+        ):
+            monitor.attack_forward_worker(q)
+
+        self.assertEqual(wait_calls, [5, 10, 20, 40, 60, 60, 5])
+        self.assertEqual(q.qsize(), 1)
+        self.assertEqual(q.get_nowait(), payload2)
+        monitor.shutdown_event.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

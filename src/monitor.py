@@ -66,6 +66,9 @@ INPUT_RETRY_DELAY = float(os.getenv("INPUT_RETRY_DELAY", "0.1"))  # delay betwee
 SOCKET_RECV_BUFFER = int(os.getenv("SOCKET_RECV_BUFFER", "1024"))  # bytes to read at once
 MAX_INPUT_LENGTH = int(os.getenv("MAX_INPUT_LENGTH", "256"))  # max chars allowed for username/password
 MAX_QUEUE_SIZE = int(os.getenv("MAX_QUEUE_SIZE", "10000"))  # max pending attack submissions
+TRANSIENT_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+INITIAL_BACKOFF_SECONDS = 5
+MAX_BACKOFF_SECONDS = 60
 
 # ============================================================================
 # GLOBAL STATE
@@ -263,6 +266,44 @@ def get_local_ip(max_retries: int = MAX_IP_RETRY_ATTEMPTS, retry_delay: float = 
 # ============================================================================
 
 
+def enqueue_attack(
+    payload: Dict[str, Any],
+    target_queue: queue.Queue[Dict[str, Any]] | None = None,
+) -> None:
+    """Enqueue an attack payload with drop-oldest eviction to keep memory strictly bounded."""
+    q = attack_queue if target_queue is None else target_queue
+    try:
+        q.put(payload, block=False)
+    except queue.Full:
+        try:
+            q.get_nowait()
+            q.task_done()
+        except queue.Empty:
+            pass
+        try:
+            q.put(payload, block=False)
+        except queue.Full:
+            logging.warning(f"[!] Attack queue full ({MAX_QUEUE_SIZE} items). Dropping attack telemetry.")
+        else:
+            logging.warning(
+                f"[!] Attack queue full ({MAX_QUEUE_SIZE} items). Evicted oldest entry to queue telemetry "
+                f"from {payload.get('source', 'unknown')}"
+            )
+
+
+def _handle_transient_failure(
+    payload: Dict[str, Any],
+    target_queue: queue.Queue[Dict[str, Any]],
+    backoff: float,
+    reason: str,
+) -> float:
+    """Log transient failure, re-enqueue payload, wait with backoff, and return next backoff."""
+    logging.error(f"{reason} (re-queueing with {backoff}s backoff)")
+    enqueue_attack(payload, target_queue)
+    shutdown_event.wait(backoff)
+    return min(backoff * 2, MAX_BACKOFF_SECONDS)
+
+
 def submit_attack(
     ip: str,
     user: str,
@@ -328,24 +369,21 @@ def submit_attack(
         "metadata": metadata,
     }
 
-    # Queue the attack for async submission (drop and log warning if queue is full)
-    try:
-        attack_queue.put(json_dict, block=False)
-    except queue.Full:
-        logging.warning(f"[!] Attack queue full ({MAX_QUEUE_SIZE} items). Dropping attack telemetry from {ip}")
+    # Queue the attack for async submission (drop-oldest eviction if queue is full)
+    enqueue_attack(json_dict)
 
 
-def attack_forward_worker() -> None:
+def attack_forward_worker(target_queue: queue.Queue[Dict[str, Any]] | None = None) -> None:
     """
     Background worker thread that forwards queued attacks to NetWatch collector.
 
-    This function runs indefinitely, pulling attacks from the queue and
-    submitting them via HTTP POST. It uses a persistent session for connection
-    pooling and includes proper error handling for network failures.
-
-    The worker runs as a daemon thread and will terminate when the main
-    program exits.
+    This function runs until shutdown_event is set and the queue is drained,
+    pulling attacks from the queue and submitting them via HTTP POST. Transient
+    failures (HTTP 429/5xx and network/timeout exceptions) re-enqueue the payload
+    with bounded drop-oldest eviction and capped exponential backoff. Permanent 4xx
+    responses are logged and dropped.
     """
+    q = attack_queue if target_queue is None else target_queue
     # Use Session for connection pooling (more efficient than individual requests)
     session = requests.Session()
     # Set a User-Agent header for better identification
@@ -358,37 +396,64 @@ def attack_forward_worker() -> None:
     url = f"{get_env('NETWATCH_COLLECTOR_URL', DEFAULT_COLLECTOR_URL)}/v2/add_attack/telnet_bruteforce"
 
     logging.info("[+] Attack forwarding worker started")
+    backoff: float = INITIAL_BACKOFF_SECONDS
 
-    while not shutdown_event.is_set() or not attack_queue.empty():
+    while not shutdown_event.is_set() or not q.empty():
         try:
             # Poll with timeout to periodically check shutdown_event
-            json_dict = attack_queue.get(timeout=1.0)
+            json_dict = q.get(timeout=1.0)
         except queue.Empty:
             continue
 
+        failed_transient = False
         try:
             response = session.post(url, json=json_dict, timeout=COLLECTOR_REQUEST_TIMEOUT)
 
             if response.status_code == 200:
-                # Success - format log message based on test mode
+                backoff = INITIAL_BACKOFF_SECONDS
                 status = "TEST MODE (NOT SAVED)" if _check_if_in_test_mode() else "SUCCESS"
                 logging.info(f"[{status}] Reported: {json_dict['source']} -> {json_dict['metadata']['username']}")
+            elif response.status_code in TRANSIENT_HTTP_STATUS_CODES:
+                backoff = _handle_transient_failure(
+                    json_dict,
+                    q,
+                    backoff,
+                    f"[!] Transient API Error {response.status_code}: {response.text[:200]}",
+                )
+                failed_transient = True
             else:
-                # Non-200 status code from API
+                # Permanent 4xx or other non-retryable status code
                 logging.error(f"[!] API Error: {response.status_code} - {response.text[:200]}")
 
         except requests.exceptions.Timeout:
-            logging.error(f"[!] Timeout forwarding attack from {json_dict.get('source', 'unknown')}")
+            backoff = _handle_transient_failure(
+                json_dict,
+                q,
+                backoff,
+                f"[!] Timeout forwarding attack from {json_dict.get('source', 'unknown')}",
+            )
+            failed_transient = True
         except requests.exceptions.RequestException as e:
-            logging.error(f"[!] Network error forwarding attack from {json_dict.get('source', 'unknown')}: {e}")
+            backoff = _handle_transient_failure(
+                json_dict,
+                q,
+                backoff,
+                f"[!] Network error forwarding attack from {json_dict.get('source', 'unknown')}: {e}",
+            )
+            failed_transient = True
         except Exception as e:
-            # Catch-all for unexpected errors to prevent worker thread death
-            logging.error(f"[!] Unexpected error in attack forwarding: {e}")
+            backoff = _handle_transient_failure(
+                json_dict,
+                q,
+                backoff,
+                f"[!] Unexpected error in attack forwarding: {e}",
+            )
+            failed_transient = True
         finally:
-            # Mark task as done regardless of success/failure
-            # Note: Failed attacks are logged but not retried to prevent
-            # memory exhaustion from persistent failures
-            attack_queue.task_done()
+            q.task_done()
+
+        if failed_transient and shutdown_event.is_set():
+            break
 
 
 # ============================================================================
