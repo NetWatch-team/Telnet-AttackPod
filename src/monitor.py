@@ -21,10 +21,20 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Dict, List, Tuple
 
 import requests
+
+from sensor_core import (
+    AttackSpool,
+    PublicIPResolver,
+    ResilientForwarder,
+    SensorHeartbeatWorker,
+    SensorWatchdog,
+    resolve_collector_urls,
+)
 
 # Global shutdown event to coordinate graceful termination
 shutdown_event = threading.Event()
@@ -74,8 +84,11 @@ MAX_BACKOFF_SECONDS = 60
 # GLOBAL STATE
 # ============================================================================
 
-# Thread-safe bounded queue for attacks pending submission to NetWatch
+# Thread-safe bounded queue for attacks pending submission to NetWatch (legacy/unit-test compatibility)
 attack_queue: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=MAX_QUEUE_SIZE)
+
+# Persistent SQLite WAL attack spool (initialized in main() when running as a service)
+_attack_spool: AttackSpool | None = None
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -318,9 +331,10 @@ def submit_attack(
     initial_command: str | None = None,
     busybox_token: str | None = None,
     payload_url: str | None = None,
+    target_spool: AttackSpool | None = None,
 ) -> None:
     """
-    Submit a captured attack to the queue for forwarding to NetWatch backend.
+    Submit a captured attack to the spool/queue for forwarding to NetWatch backend.
 
     This function filters out attacks from/to private IP addresses to prevent
     false positives and reduce backend processing load. Attacks involving
@@ -328,7 +342,7 @@ def submit_attack(
     submitted.
     """
     # Filter out attacks involving private/local IPs
-    if is_private_ip(ip) or is_private_ip(ATTACKPOD_LOCAL_IP):
+    if is_private_ip(ip) or (ATTACKPOD_LOCAL_IP and is_private_ip(ATTACKPOD_LOCAL_IP)):
         logging.info(
             f"[FILTERED] Skipping attack from/to private IP - "
             f"Source: {ip}, Destination: {ATTACKPOD_LOCAL_IP}, User: {user}"
@@ -369,8 +383,12 @@ def submit_attack(
         "metadata": metadata,
     }
 
-    # Queue the attack for async submission (drop-oldest eviction if queue is full)
-    enqueue_attack(json_dict)
+    # Persist to SQLite WAL spool when active; fall back to legacy in-memory queue for unit tests
+    spool = target_spool if target_spool is not None else _attack_spool
+    if spool is not None:
+        spool.enqueue(json_dict)
+    else:
+        enqueue_attack(json_dict)
 
 
 def attack_forward_worker(target_queue: queue.Queue[Dict[str, Any]] | None = None) -> None:
@@ -740,7 +758,10 @@ def handle_client(
 # ============================================================================
 
 
-def start_telnet_server(local_ip: str, max_clients: int = MAX_CONCURRENT_CLIENTS) -> None:
+def start_telnet_server(
+    local_ip: str | Callable[[], str | None],
+    max_clients: int = MAX_CONCURRENT_CLIENTS,
+) -> None:
     """
     Start the main Telnet server loop.
 
@@ -752,7 +773,7 @@ def start_telnet_server(local_ip: str, max_clients: int = MAX_CONCURRENT_CLIENTS
     this to port 23 externally via the docker-compose configuration.
 
     Args:
-        local_ip: This sensor's public IP address (for attack reporting)
+        local_ip: This sensor's public IP address (string or callable returning current IP)
         max_clients: Maximum concurrent active client connections permitted
     """
     # Create TCP socket
@@ -765,8 +786,9 @@ def start_telnet_server(local_ip: str, max_clients: int = MAX_CONCURRENT_CLIENTS
 
     semaphore = threading.BoundedSemaphore(max_clients)
 
+    initial_ip = (local_ip() or "(resolving in background)") if callable(local_ip) else local_ip
     logging.info(f"[+] Telnet server listening on {TELNET_BIND_HOST}:{TELNET_INTERNAL_PORT}")
-    logging.info(f"[+] Attack submissions will report destination IP: {local_ip}")
+    logging.info(f"[+] Attack submissions will report destination IP: {initial_ip}")
     logging.info(f"[+] Max concurrent client connections: {max_clients}")
 
     # Main accept loop with timeout to allow checking shutdown_event
@@ -802,7 +824,8 @@ def start_telnet_server(local_ip: str, max_clients: int = MAX_CONCURRENT_CLIENTS
             continue
 
         # Spawn a new daemon thread to handle this client
-        threading.Thread(target=handle_client, args=(client_socket, local_ip, semaphore), daemon=True).start()
+        current_ip = (local_ip() or "") if callable(local_ip) else local_ip
+        threading.Thread(target=handle_client, args=(client_socket, current_ip, semaphore), daemon=True).start()
 
     logging.info("[+] Shutting down server socket...")
     try:
@@ -822,7 +845,11 @@ def handle_shutdown_signal(signum, _frame) -> None:
 # MAIN ENTRY POINT
 # ============================================================================
 
-if __name__ == "__main__":
+
+def main() -> None:
+    """Run the resilient NetWatch Telnet AttackPod service."""
+    global _attack_spool
+
     # Register graceful signal handlers
     signal.signal(signal.SIGINT, handle_shutdown_signal)
     signal.signal(signal.SIGTERM, handle_shutdown_signal)
@@ -849,24 +876,93 @@ if __name__ == "__main__":
         logging.info("################################")
         logging.info("")
 
-    # Determine this sensor's public IP address
-    # Use explicit configuration if provided, otherwise auto-detect
-    ATTACKPOD_LOCAL_IP = get_env("ATTACK_POD_IP", "") or get_local_ip()
-    logging.info(f"[+] Sensor destination IP: {ATTACKPOD_LOCAL_IP}")
+    collector_urls = resolve_collector_urls()
+    sensor_version = get_env("NETWATCH_SENSOR_VERSION", get_env("SENSOR_VERSION", "2.0.0"))
+    sensor_variant = get_env("NETWATCH_SENSOR_VARIANT", get_env("SENSOR_VARIANT", "standard"))
+
+    # Initialize persistent SQLite WAL spool (falls back to :memory: on read-only filesystems)
+    spool = AttackSpool()
+    _attack_spool = spool
+    logging.info(f"[+] Attack spool initialized: {spool.db_path} (pending={spool.depth()})")
+
+    # Non-blocking public IP resolver (listener starts immediately even if backend is down)
+    ip_resolver = PublicIPResolver(
+        collector_urls=collector_urls,
+        shutdown_event=shutdown_event,
+    )
+    ip_resolver.start()
+    initial_ip = ip_resolver.wait_initial(timeout=2.0)
+    logging.info(f"[+] Sensor destination IP: {initial_ip or '(resolving in background)'}")
 
     # Log configuration for debugging
-    logging.info(f"[+] Collector URL: {get_env('NETWATCH_COLLECTOR_URL', DEFAULT_COLLECTOR_URL)}")
+    logging.info(f"[+] Collector URLs: {', '.join(collector_urls)}")
     logging.info(f"[+] Sensor UUID: {get_env('SENSOR_UUID', '(not set)')}")
     logging.info(f"[+] TLP Level: {get_env('SENSOR_TLP', 'CLEAR')}")
+    logging.info(f"[+] Sensor Version/Variant: {sensor_version} ({sensor_variant})")
 
-    # Start the background worker thread for attack forwarding
-    worker_thread = threading.Thread(target=attack_forward_worker, daemon=True)
-    worker_thread.start()
+    forwarder = ResilientForwarder(
+        spool=spool,
+        path_fragment="telnet_bruteforce",
+        sensor_type="TELNET",
+        collector_urls=collector_urls,
+        authorization=get_env("NETWATCH_COLLECTOR_AUTHORIZATION", ""),
+        sensor_version=sensor_version,
+        sensor_variant=sensor_variant,
+        shutdown_event=shutdown_event,
+        ip_resolver=ip_resolver,
+        test_mode=_check_if_in_test_mode(),
+    )
 
-    # Start the main Telnet server (runs in main thread until shutdown_event)
-    start_telnet_server(ATTACKPOD_LOCAL_IP)
+    forwarder_thread: threading.Thread | None = None
 
-    # Wait for attack queue to drain before full process termination
-    logging.info("[+] Flushing remaining queued attacks...")
-    worker_thread.join(timeout=5.0)
-    logging.info("[+] NetWatch Telnet AttackPod stopped cleanly.")
+    def start_forwarder_thread() -> threading.Thread:
+        nonlocal forwarder_thread
+        thread = threading.Thread(target=forwarder.run_forever, name="resilient-forwarder", daemon=True)
+        thread.start()
+        forwarder_thread = thread
+        return thread
+
+    start_forwarder_thread()
+
+    heartbeat = SensorHeartbeatWorker(
+        sensor_type="telnet",
+        spool=spool,
+        collector_urls=collector_urls,
+        authorization=get_env("NETWATCH_COLLECTOR_AUTHORIZATION", ""),
+        sensor_version=sensor_version,
+        sensor_variant=sensor_variant,
+        shutdown_event=shutdown_event,
+    )
+    heartbeat.start()
+
+    watchdog = SensorWatchdog(shutdown_event=shutdown_event)
+    watchdog.register_port(TELNET_INTERNAL_PORT, host="127.0.0.1", name="telnet-listener")
+    watchdog.register_worker(
+        name="resilient-forwarder",
+        get_thread=lambda: forwarder_thread,
+        restart=start_forwarder_thread,
+        get_heartbeat=lambda: forwarder.last_heartbeat,
+    )
+    watchdog.start()
+
+    try:
+        # Start the main Telnet server (runs in main thread until shutdown_event)
+        start_telnet_server(ip_resolver.get_ip)
+    finally:
+        logging.info("[+] Stopping background workers and flushing remaining queued attacks...")
+        watchdog.stop()
+        heartbeat.stop()
+        ip_resolver.stop()
+        forwarder.stop()
+        if forwarder_thread is not None:
+            forwarder_thread.join(timeout=3.0)
+        remaining = forwarder.flush(timeout=5.0)
+        if remaining > 0:
+            logging.info(f"[+] {remaining} event(s) persisted in {spool.db_path} for delivery on next start.")
+        spool.close()
+        _attack_spool = None
+        logging.info("[+] NetWatch Telnet AttackPod stopped cleanly.")
+
+
+if __name__ == "__main__":
+    main()

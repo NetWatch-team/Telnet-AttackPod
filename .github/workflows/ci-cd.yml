@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   REGISTRY_IMAGE: docker.netwatch.team/netwatch_telnet-attackpod
   BUILD_CONTEXT: src
@@ -25,9 +28,9 @@ jobs:
       - name: Code Formatting Check (Ruff Format)
         run: ruff format --check ${{ env.SRC_DIR }}
       - name: Dead Code Check (Vulture)
-        run: vulture ${{ env.SRC_DIR }}/monitor.py --min-confidence 80
+        run: vulture ${{ env.SRC_DIR }}/monitor.py ${{ env.SRC_DIR }}/sensor_core.py ${{ env.SRC_DIR }}/lts_supervisor.py --min-confidence 80
       - name: Static Type Check (Mypy)
-        run: mypy ${{ env.SRC_DIR }}/monitor.py
+        run: mypy ${{ env.SRC_DIR }}/monitor.py ${{ env.SRC_DIR }}/sensor_core.py ${{ env.SRC_DIR }}/lts_supervisor.py
       - name: Dockerfile Best Practices Lint (Hadolint)
         run: hadolint --failure-threshold warning ${{ env.DOCKERFILE_PATH }}
 
@@ -41,7 +44,7 @@ jobs:
       - name: Hardcoded Secrets & Key Scan (Gitleaks)
         run: gitleaks detect --source . --no-banner --redact --verbose
       - name: Python SAST Security Scan (Bandit)
-        run: bandit ${{ env.SRC_DIR }}/monitor.py -ll -ii
+        run: bandit ${{ env.SRC_DIR }}/monitor.py ${{ env.SRC_DIR }}/sensor_core.py ${{ env.SRC_DIR }}/lts_supervisor.py -ll -ii
       - name: Dependency Vulnerability Audit (pip-audit)
         run: pip-audit -r ${{ env.REQUIREMENTS_FILE }} --strict --desc
       - name: Validate Secure Configuration Defaults
@@ -76,21 +79,31 @@ jobs:
           PYTHONPATH=${{ env.SRC_DIR }} .ci-venv/bin/pytest ${{ env.SRC_DIR }} -v
 
   build-scan-and-push:
-    name: "Gate 4: Container Build, Trivy Scan & Push to Registry"
+    name: "Gate 4: Container Build (Standard & LTS), Trivy Scan & Push"
     needs: [quality-gate, security-gate, test-gate]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: [self-hosted, netwatch-core]
     steps:
       - uses: actions/checkout@v4
-      - name: Build Immutable Container Image
+      - name: Build Standard Immutable Container Image
         run: |
           docker build \
+            --target standard \
             -t ${{ env.REGISTRY_IMAGE }}:${{ github.sha }} \
             -t ${{ env.REGISTRY_IMAGE }}:prod \
             -t ${{ env.REGISTRY_IMAGE }}:latest \
             -f ${{ env.DOCKERFILE_PATH }} \
             ${{ env.BUILD_CONTEXT }}
-      - name: Container OS & Package Vulnerability Scan (Trivy)
+      - name: Build LTS Self-Updating Container Image
+        run: |
+          docker build \
+            --target lts \
+            -t ${{ env.REGISTRY_IMAGE }}:lts-${{ github.sha }} \
+            -t ${{ env.REGISTRY_IMAGE }}:lts-prod \
+            -t ${{ env.REGISTRY_IMAGE }}:lts \
+            -f ${{ env.DOCKERFILE_PATH }} \
+            ${{ env.BUILD_CONTEXT }}
+      - name: Container OS & Package Vulnerability Scan (Trivy - Standard & LTS)
         run: |
           trivy image \
             --exit-code 1 \
@@ -99,19 +112,35 @@ jobs:
             --no-progress \
             ${{ env.REGISTRY_IMAGE }}:${{ github.sha }}
           trivy image \
+            --exit-code 1 \
+            --ignore-unfixed \
+            --severity CRITICAL,HIGH \
+            --no-progress \
+            ${{ env.REGISTRY_IMAGE }}:lts-${{ github.sha }}
+          trivy image \
             --format cyclonedx \
-            --output sbom.cdx.json \
+            --output sbom-standard.cdx.json \
             --no-progress \
             ${{ env.REGISTRY_IMAGE }}:${{ github.sha }}
+          trivy image \
+            --format cyclonedx \
+            --output sbom-lts.cdx.json \
+            --no-progress \
+            ${{ env.REGISTRY_IMAGE }}:lts-${{ github.sha }}
 
-      - name: Upload CycloneDX SBOM Artifact
+      - name: Upload CycloneDX SBOM Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: cyclonedx-sbom-${{ github.sha }}
-          path: sbom.cdx.json
+          path: |
+            sbom-standard.cdx.json
+            sbom-lts.cdx.json
           retention-days: 30
-      - name: Push Verified Image to Private Registry (docker.netwatch.team)
+      - name: Push Verified Standard & LTS Images to Private Registry (docker.netwatch.team)
         run: |
           docker push ${{ env.REGISTRY_IMAGE }}:${{ github.sha }}
           docker push ${{ env.REGISTRY_IMAGE }}:prod
           docker push ${{ env.REGISTRY_IMAGE }}:latest
+          docker push ${{ env.REGISTRY_IMAGE }}:lts-${{ github.sha }}
+          docker push ${{ env.REGISTRY_IMAGE }}:lts-prod
+          docker push ${{ env.REGISTRY_IMAGE }}:lts

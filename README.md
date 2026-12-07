@@ -74,6 +74,27 @@ docker compose up --force-recreate -d && docker compose logs -tf
 ```
 When you're finished reviewing, you can stop the log output with `[Ctrl-C]`.
 
+## Deployment Variants: Standard vs. LTS
+
+The Telnet-AttackPod ships in **two Docker variants** built from the same multi-stage `src/Dockerfile`:
+
+| Property | `standard` Variant (`docker-compose.yml`) | `lts` Variant (`docker-compose.lts.yml`) |
+| :--- | :--- | :--- |
+| **Image Tags** | `:latest`, `:prod`, `:<sha>` | `:lts`, `:lts-prod`, `:lts-<sha>` |
+| **Docker Target** | `--target standard` (default) | `--target lts` |
+| **Auto-Updates** | Disabled (managed externally via Docker/K8s/Watchtower) | Enabled via unprivileged A/B supervisor with Ed25519 signature verification & burn-in auto-rollback (no `docker.sock` required) |
+| **Resilience Core** | Persistent SQLite WAL spool, multi-endpoint failover (`NETWATCH_COLLECTOR_URLS`), batch delivery with single-event fallback, non-blocking startup, internal watchdog, heartbeats | Full Resilience Core + automatic rollback & version blacklisting on failed burn-in |
+| **Recommended For** | Enterprise / Fleet-managed / Kubernetes deployments | Community volunteers, Raspberry Pis, unattended VPS nodes |
+
+### Running the LTS Self-Updating Variant
+
+```bash
+docker compose -f docker-compose.lts.yml up -d
+docker compose -f docker-compose.lts.yml logs -tf
+```
+
+The LTS container persists its SQLite WAL attack spool, cached public IP state, and verified A/B releases in the named volume `netwatch_telnet_data` mounted at `/var/lib/netwatch`.
+
 ## Testing the Telnet-AttackPod
 
 When your Telnet-AttackPod is running, all login attempts are being sent to the Netwatch project. **This may include any attempt of you to test the system!**
@@ -92,12 +113,10 @@ Enter any username and password when prompted. You should see the attack capture
 
 ## Running Tests
 
-Unit tests can be run with pytest:
+Unit, resilience, and LTS security tests can be run with pytest:
 
 ```bash
-cd src/
-pip install -r requirements-test.txt
-pytest tests.py -v
+PYTHONPATH=src pytest src -v
 ```
 
 ## RFC 1918 Private IP Filtering

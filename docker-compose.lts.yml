@@ -1,0 +1,43 @@
+services:
+  NetWatchTelnetAttackPodLTS:
+    build:
+      context: ./src
+      dockerfile: Dockerfile
+      target: lts
+    image: docker.netwatch.team/netwatch_telnet-attackpod:lts
+    container_name: netwatch_telnet-attackpod-lts
+    environment:
+      # Required: must be set to real non-placeholder values in .env
+      SENSOR_UUID: "${SENSOR_UUID:?SENSOR_UUID must be set in .env}"
+      SENSOR_TLP: "${SENSOR_TLP:-CLEAR}"
+      SENSOR_CHANNEL: "lts"
+      NETWATCH_COLLECTOR_AUTHORIZATION: "${NETWATCH_COLLECTOR_AUTHORIZATION:?NETWATCH_COLLECTOR_AUTHORIZATION must be set in .env}"
+      NETWATCH_COLLECTOR_URLS: "${NETWATCH_COLLECTOR_URLS:-https://api.netwatch.team,https://api.netwatch.de}"
+      # Explicit container-scoped bind host for port mapping 23:2323 (app defaults to 127.0.0.1)
+      TELNET_BIND_HOST: "${TELNET_BIND_HOST:-0.0.0.0}"
+      ATTACK_POD_IP: "${ATTACK_POD_IP:-}"
+      NETWATCH_TEST_MODE: "${NETWATCH_TEST_MODE:-false}"
+    volumes:
+      - netwatch_telnet_data:/var/lib/netwatch
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    restart: unless-stopped
+    ports:
+      - "${NETWATCH_PORT:-23}:2323"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+        reservations:
+          cpus: "0.10"
+          memory: 128M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10M"
+        max-file: "2"
+
+volumes:
+  netwatch_telnet_data:
