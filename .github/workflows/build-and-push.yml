@@ -6,6 +6,17 @@ on:
     tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
+  release:
+    types: [ released ]
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Release version for LTS bundle packaging"
+        required: false
+        default: "2.0.0"
+
+permissions:
+  contents: write
 
 jobs:
   test:
@@ -92,3 +103,70 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta-lts.outputs.tags }}
           labels: ${{ steps.meta-lts.outputs.labels }}
+
+  publish-bundles:
+    name: Package, Sign & Register LTS Release Bundles (${{ matrix.arch }})
+    needs: test
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+          - arch: arm64
+          - arch: armv7
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Package & Sign Release Bundle
+        env:
+          NETWATCH_RELEASE_SIGNING_KEY: ${{ secrets.NETWATCH_RELEASE_SIGNING_KEY }}
+        run: |
+          version="${{ github.event.release.tag_name || inputs.release_version || github.ref_name }}"
+          version=$(echo "$version" | sed -E 's/^v//; s/[^a-zA-Z0-9_.-]/_/g')
+          if [ -z "$version" ]; then
+            version="2.0.0"
+          fi
+
+          python3 -m pip install --upgrade pip
+          python3 -m pip install cryptography
+          python3 scripts/build_release_bundle.py \
+            --version "$version" \
+            --sensor-type telnet \
+            --arch "${{ matrix.arch }}" \
+            --abi python-3.12 \
+            --src-dir src \
+            --output-dir dist
+
+      - name: Upload Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lts-bundle-${{ matrix.arch }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Attach Bundles to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber
+
+      - name: Register Signed Release with NetWatch API-Gateway
+        if: github.event_name == 'release'
+        env:
+          SENSOR_RELEASE_ADMIN_TOKEN: ${{ secrets.SENSOR_RELEASE_ADMIN_TOKEN }}
+        run: |
+          python3 scripts/register_release.py \
+            --metadata-glob "dist/*.metadata.json" \
+            --repo "${{ github.repository }}" \
+            --tag "${{ github.event.release.tag_name }}" \
+            --channel lts \
+            --rollout-pct 10
