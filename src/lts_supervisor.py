@@ -302,6 +302,8 @@ def preflight_validate(extract_dir: Path, entrypoint: str) -> None:
 
     sshd_path = extract_dir / "bin" / "sshd"
     if sshd_path.is_file():
+        # Owner-only rwx (0o700) is required to execute pre-flight sshd; no group/other access
+        # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
         os.chmod(sshd_path, 0o700)
         try:
             result = subprocess.run(

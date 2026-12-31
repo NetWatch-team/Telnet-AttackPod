@@ -105,6 +105,7 @@ def update_http_server():
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            _ = (format, args)
             return
 
         def do_GET(self) -> None:

@@ -49,7 +49,7 @@ class TestMonitorAdvancedFunctions(unittest.TestCase):
 
     @patch("monitor.time.sleep")
     @patch("monitor.requests.get")
-    def test_get_local_ip_failure(self, mock_get, mock_sleep):
+    def test_get_local_ip_failure(self, mock_get, _mock_sleep):
         """Test IP detection failure handling"""
         # Mock a failed response from the API
         mock_response = MagicMock()
